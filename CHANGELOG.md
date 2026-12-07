@@ -2,6 +2,8 @@
 
 Unreleased
 ===
+- Capture passes: **World** and **Skater** are replaced by **Normals** (surface directions from the depth buffer, camera space) and **Greenscreen** (the skater over pure green)
+- New **Lens** window: focal lengths 14 to 135 mm that set the freecam's view, fisheye, barrel/pincushion distortion, colour fringing and vignette; depth of field that can follow the lens's focal length and focus on the skater; lens flare from the brightest lights in the frame; lens dirt (dust, smudges, water drops or an image) lit by bright light and the flare
 - Add THAW / reTHAWed compatibility (`thaw.exe`, `rethawed.exe`)
   - Freecam keyframing and camera paths, including FOV
   - Replays record the skater, the camera, cars and pedestrians

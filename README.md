@@ -113,19 +113,21 @@ for every frame the game draws, however long saving takes. So 500 fps is as smoo
     "Depth white at" (game units). For depth of field or fog in an editor. Needs a graphics
     driver with readable depth buffers (INTZ), and no anti-aliasing on the game's depth
     buffer.
-  - **World**: every frame drawn a second time with the skater hidden (the world held
-    still in between).
-  - **Skater**: the image with an alpha channel that keeps only where Image and World
-    differ: the skater, and what it changes (its shadow, reflections). ProRes 4444 or PNG
-    keep the alpha; with H.264 this pass is written as PNGs.
+  - **Normals**: which way each surface faces, worked out from the depth buffer, in the
+    camera's space: X right in red, Y up in green, Z toward the camera in blue (the sky
+    black). For relighting in an editor. Needs readable depth, as Depth does.
+  - **Greenscreen**: the skater (and its shadow, reflections) over pure green
+    (RGB 0,177,64), for keying. Every frame is drawn a second time with the skater hidden
+    (the world held still in between) and the skater is kept where the two differ by more
+    than "Key threshold".
 
 **View in game** shows a pass live in the game instead of the normal image, so you can
 check it while you frame the shot: **Depth** as grey (set its range with "Depth white at"),
-**World** without the skater, **Skater** as the skater over a checkerboard (it compares
-every other frame, so pause playback to check the threshold). World and Skater need a
-replay playing or paused in the freecam. Starting a capture switches the view back to Image.
+**Normals** in colour, **Greenscreen** as the skater over green (it compares every other
+frame, so pause playback to check the threshold). Greenscreen needs a replay playing or
+paused in the freecam. Starting a capture switches the view back to Image.
 
-**Image from** picks where the Image, World and Skater passes are read:
+**Image from** picks where the Image and Greenscreen passes are read:
 - **Game**: the game's own frame (Direct3D 9), before anything further down the chain.
 - **Screen**: what reaches the screen, after ReShade and its add-ons (DLSS, RenoDX, ...).
   Needs ReShade with add-on support running on dgVoodoo's DirectX 11 output (ReShade as
@@ -139,10 +141,36 @@ replay playing or paused in the freecam. Starting a capture switches the view ba
     stop early. Close ReShade's own overlay too, and turn off its clock / FPS display: they
     are drawn into the same image.
   - HDR (HDR10 or scRGB swap chains) is brought down to SDR with 203 nits as white.
-  - The Skater matte compares two renders of the same moment. Neural rendering and
-    temporal effects do not draw them exactly alike, so the matte gets noisier: raise
-    "Skater threshold", or capture the matte with **Game**.
-  - Depth is always read from the game.
+  - Greenscreen compares two renders of the same moment. Neural rendering and temporal
+    effects do not draw them exactly alike, so the key gets noisier: raise
+    "Key threshold", or capture it with **Game**.
+  - Depth and Normals are always read from the game.
+
+### Lens
+The **Lens** window (freecam) puts a camera's glass in front of the game, drawn into the
+game's frame, so captures have it and falke's overlay does not.
+- **Lens**: presets from a fisheye through 14, 18, 22, 24, 35, 50, 85, 100 to 135 mm. A
+  focal length (full frame, 36 mm across) sets the freecam's view (18 mm is 90° across);
+  untick "Sets the view" to keep the camera's own. **Fisheye** (equisolid, up to 220°,
+  optionally circular) has the game draw a wider view and bends it; the game draws at most
+  150° across, so beyond that the edges stretch. **Distortion** (barrel above 0,
+  pincushion below), **Colour fringing** and **Vignette**.
+- **Depth of field**: a lens blur from the depth buffer, focused on the skater or at a
+  distance. Its strength comes from the focal length (the Lens's, if "Focal length from
+  the lens" is on, so a 135 mm blurs much more than a 22 mm) and the aperture (f-number).
+  Round or bladed bokeh, with bright spots standing out. Needs readable depth.
+- **Lens flare**: from the brightest lights found in each frame (a green traffic light
+  gives a green flare) or from a point: a glow, rays, an anamorphic streak, ghosts along
+  the line through the middle, and a halo.
+- **Lens dirt**: dust, smudges, both, water drops, or a PNG of lens dirt (light dirt on
+  black), seen only where light catches it: by bright parts of the picture and by the
+  flare's lights.
+
+The order is that of a camera: depth of field, then flare and dirt, then the lens bends
+the whole picture. The shaders are compiled on first use with Windows' own
+`d3dcompiler_47.dll`; if that fails the reason shows at the top of the window. With
+Greenscreen, turn the lens effects off (or expect a noisier key): the flare and dirt
+differ between the two renders.
 
 ### How a replay works
 A `.flk` file stores the skater's bone poses and the camera, frame by frame. It does
