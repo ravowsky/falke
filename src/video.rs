@@ -88,12 +88,14 @@ pub struct Settings {
     pub speed: f32,
     pub image: bool,
     pub depth: bool,
-    pub world: bool,
-    pub skater: bool,
+    /// Which way surfaces face (from the depth buffer), as colours.
+    pub normals: bool,
+    /// The skater (and what moves with it) over a green background, for keying.
+    pub greenscreen: bool,
     /// The distance (game units) the Depth pass reaches white at.
     pub depth_far: f32,
-    /// How different (0-255, any colour channel) Image and World must be for a pixel to
-    /// count as the skater.
+    /// How different (0-255, any colour channel) the frame with and without the skater
+    /// must be for a pixel to count as the skater (Greenscreen).
     pub matte_threshold: u8,
     /// Image, World and Skater from what reaches the screen (after ReShade and its add-ons:
     /// DLSS, RenoDX, ...) instead of the game's own image. See `final_image`.
@@ -114,8 +116,8 @@ impl Default for Settings {
             speed: 1.0,
             image: true,
             depth: false,
-            world: false,
-            skater: false,
+            normals: false,
+            greenscreen: false,
             depth_far: 3000.0,
             matte_threshold: 6,
             final_image: false,
@@ -138,7 +140,12 @@ impl Settings {
 
     /// Whether every frame is drawn a second time, without the skater.
     fn second_pass(&self) -> bool {
-        self.world || self.skater
+        self.greenscreen
+    }
+
+    /// Whether the depth buffer is read.
+    fn reads_depth(&self) -> bool {
+        self.depth || self.normals
     }
 }
 
@@ -254,7 +261,7 @@ pub fn start(settings: Settings) -> Result<()> {
     if settings.name.trim().is_empty() {
         bail!("give the capture a name");
     }
-    if !(settings.image || settings.depth || settings.world || settings.skater) {
+    if !(settings.image || settings.depth || settings.normals || settings.greenscreen) {
         bail!("pick at least one pass");
     }
     if settings.end <= settings.start {
@@ -456,7 +463,7 @@ pub fn on_present(dev: &IDirect3DDevice9) {
 
 unsafe fn present_step(s: &mut Session, dev: &IDirect3DDevice9) -> Result<()> {
     if s.gpu.is_none() {
-        s.gpu = Some(unsafe { Gpu::new(dev, s.settings.depth)? });
+        s.gpu = Some(unsafe { Gpu::new(dev, s.settings.reads_depth().then_some(DEPTH_CAPTURE))? });
     }
     let mut jobs = Vec::new();
     if s.settings.final_image {
@@ -465,8 +472,8 @@ unsafe fn present_step(s: &mut Session, dev: &IDirect3DDevice9) -> Result<()> {
         let gpu = s.gpu.as_mut().unwrap();
         let size = (gpu.width, gpu.height);
         let image = unsafe { gpu.read_color(dev)? };
-        if step.pass == Pass::Main && s.settings.depth {
-            jobs.push(unsafe { read_depth_job(s, dev, step)? });
+        if step.pass == Pass::Main && s.settings.reads_depth() {
+            unsafe { read_depth_jobs(s, dev, step, &mut jobs)? };
         }
         consume_color(s, step, image, size, &mut jobs)?;
     }
@@ -481,8 +488,8 @@ unsafe fn present_step(s: &mut Session, dev: &IDirect3DDevice9) -> Result<()> {
 /// the swap chain after ReShade, read on the present thread whenever it gets there.
 unsafe fn present_final(s: &mut Session, dev: &IDirect3DDevice9, jobs: &mut Vec<Job>) -> Result<()> {
     if let Some(step) = s.shown {
-        if step.pass == Pass::Main && s.shown_hold == 0 && s.settings.depth {
-            jobs.push(unsafe { read_depth_job(s, dev, step)? });
+        if step.pass == Pass::Main && s.shown_hold == 0 && s.settings.reads_depth() {
+            unsafe { read_depth_jobs(s, dev, step, jobs)? };
         }
     }
     // This frame and the `settle` before it all show the step: whatever the present thread
@@ -517,15 +524,40 @@ unsafe fn present_final(s: &mut Session, dev: &IDirect3DDevice9, jobs: &mut Vec<
     Ok(())
 }
 
-unsafe fn read_depth_job(s: &mut Session, dev: &IDirect3DDevice9, step: Step) -> Result<Job> {
+/// The Depth and Normals passes of a step, from the depth buffer.
+unsafe fn read_depth_jobs(
+    s: &mut Session,
+    dev: &IDirect3DDevice9,
+    step: Step,
+    jobs: &mut Vec<Job>,
+) -> Result<()> {
     let gpu = s.gpu.as_mut().context("no capture targets")?;
     let raw = unsafe { gpu.read_depth(dev)? };
     let (near, far) = game::depth_range().unwrap_or((2.0, 100_000.0));
-    Ok(Job::Depth {
-        frame: step.frame,
-        size: (gpu.width, gpu.height),
-        depth: depth16(&raw, near, far, s.settings.depth_far),
-    })
+    let size = (gpu.width, gpu.height);
+    if s.settings.normals {
+        jobs.push(Job::Color {
+            pass: "normals",
+            frame: step.frame,
+            size,
+            bgra: normals(&raw, size, near, far, view_tan()),
+            alpha: false,
+        });
+    }
+    if s.settings.depth {
+        jobs.push(Job::Depth {
+            frame: step.frame,
+            size,
+            depth: depth16(&raw, near, far, s.settings.depth_far),
+        });
+    }
+    Ok(())
+}
+
+/// tan(half the view across) the game draws with now.
+fn view_tan() -> f32 {
+    let fov = game::camera().map(|c| c.fov).or_else(game::fov).unwrap_or(90.0);
+    (fov.clamp(1.0, 179.0).to_radians() * 0.5).tan()
 }
 
 /// The colour image of a step: saved, or held for the matte until the NoSkater pass comes.
@@ -566,23 +598,14 @@ fn consume_color(
             let world = image;
             let image = s.held.take().context("the Image pass is missing")?;
             if image.len() != world.len() {
-                bail!("the image changed size between the Image and World passes");
+                bail!("the image changed size between the two renders of a frame");
             }
-            if s.settings.skater {
+            if s.settings.greenscreen {
                 jobs.push(Job::Color {
-                    pass: "skater",
+                    pass: "greenscreen",
                     frame: step.frame,
                     size,
-                    bgra: matte(&image, &world, s.settings.matte_threshold),
-                    alpha: true,
-                });
-            }
-            if s.settings.world {
-                jobs.push(Job::Color {
-                    pass: "world",
-                    frame: step.frame,
-                    size,
-                    bgra: world,
+                    bgra: greenscreen(&matte(&image, &world, s.settings.matte_threshold)),
                     alpha: false,
                 });
             }
@@ -620,7 +643,7 @@ pub fn request_stop() {
 }
 
 /// The device is being reset: the capture's GPU resources are gone with it.
-pub fn on_reset() {
+pub fn on_reset(dev: &IDirect3DDevice9) {
     if let Some(v) = VIEW_GPU.lock().unwrap_or_else(|e| e.into_inner()).take() {
         v.release();
     }
@@ -630,7 +653,8 @@ pub fn on_reset() {
             s,
             Some("the game reset its display (resolution change?)".into()),
         );
-    }
+    }    crate::look::on_reset(dev);
+    depth_forget(dev);
 }
 
 /// While the depth pass runs, the game's depth buffer is swapped for one that can be read.
@@ -651,19 +675,19 @@ static DEPTH_SWAP: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 pub enum View {
     Image,
     Depth,
-    World,
-    Skater,
+    Normals,
+    Greenscreen,
 }
 
 impl View {
-    pub const ALL: [View; 4] = [View::Image, View::Depth, View::World, View::Skater];
+    pub const ALL: [View; 4] = [View::Image, View::Depth, View::Normals, View::Greenscreen];
 
     pub fn label(self) -> &'static str {
         match self {
             View::Image => "Image",
             View::Depth => "Depth",
-            View::World => "World",
-            View::Skater => "Skater",
+            View::Normals => "Normals",
+            View::Greenscreen => "Greenscreen",
         }
     }
 }
@@ -713,7 +737,7 @@ pub fn view() -> View {
     view_state().view
 }
 
-/// The Depth and Skater views follow these capture settings.
+/// The Depth and Greenscreen views follow these capture settings.
 pub fn set_view_settings(depth_far: f32, matte_threshold: u8) {
     let mut v = view_state();
     v.depth_far = depth_far;
@@ -730,9 +754,8 @@ pub fn view_error() -> Option<String> {
 pub fn view_hides_skater() -> bool {
     let v = view_state();
     match v.view {
-        View::World => true,
-        // The Skater view draws every other frame without the skater, to compare.
-        View::Skater => !v.hidden_frame,
+        // The Greenscreen view draws every other frame without the skater, to compare.
+        View::Greenscreen => !v.hidden_frame,
         _ => false,
     }
 }
@@ -774,8 +797,8 @@ const DEPTH_VIEW_SHADER_END: [u32; 4] = [
     0x0000_FFFF, // end
 ];
 
-/// What a view needs on the GPU: the capture's surfaces (and the depth swap for Depth),
-/// a shader, and for Skater a texture the composite is uploaded to.
+/// What a view needs on the GPU: the capture's surfaces (and the depth swap for Depth and
+/// Normals), a shader, and for Normals and Greenscreen a texture the picture is uploaded to.
 struct ViewGpu {
     base: Gpu,
     depth_shader: Option<IDirect3DPixelShader9>,
@@ -793,7 +816,10 @@ unsafe impl Send for ViewGpu {}
 impl ViewGpu {
     unsafe fn new(dev: &IDirect3DDevice9, view: View) -> Result<Self> {
         unsafe {
-            let base = Gpu::new(dev, view == View::Depth)?;
+            let base = Gpu::new(
+                dev,
+                matches!(view, View::Depth | View::Normals).then_some(DEPTH_VIEW),
+            )?;
             let depth_shader = if view == View::Depth {
                 let code: Vec<u32> = DEPTH_VIEW_SHADER
                     .iter()
@@ -848,7 +874,7 @@ unsafe fn present_view(dev: &IDirect3DDevice9) {
         let v = view_state();
         (v.view, v.depth_far, v.matte_threshold)
     };
-    if matches!(view, View::Image | View::World) {
+    if view == View::Image {
         return;
     }
     let mut guard = VIEW_GPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -868,7 +894,8 @@ unsafe fn present_view(dev: &IDirect3DDevice9) {
     let result = unsafe {
         match view {
             View::Depth => view_depth(dev, g, depth_far),
-            _ => view_skater(dev, g, threshold),
+            View::Normals => view_normals(dev, g),
+            _ => view_greenscreen(dev, g, threshold),
         }
     };
     drop(guard);
@@ -880,7 +907,8 @@ unsafe fn present_view(dev: &IDirect3DDevice9) {
 }
 
 unsafe fn view_depth(dev: &IDirect3DDevice9, g: &ViewGpu, depth_far: f32) -> Result<()> {
-    let d = g.base.depth.as_ref().context("depth is not set up")?;
+    let guard = shared_depth();
+    let d = &guard.as_ref().context("depth is not set up")?.gpu;
     let shader = g.depth_shader.as_ref().context("no depth shader")?;
     let (near, far) = game::depth_range().unwrap_or((2.0, 100_000.0));
     // distance / depth_far = near * far / (far - z * (far - near)) / depth_far
@@ -898,9 +926,56 @@ unsafe fn view_depth(dev: &IDirect3DDevice9, g: &ViewGpu, depth_far: f32) -> Res
     }
 }
 
-/// Every other frame is drawn without the skater; the pair gives the Skater pass, which is
-/// shown on both (so the screen does not flicker between the two).
-unsafe fn view_skater(dev: &IDirect3DDevice9, g: &mut ViewGpu, threshold: u8) -> Result<()> {
+/// The Normals pass, worked out from the depth buffer each frame.
+unsafe fn view_normals(dev: &IDirect3DDevice9, g: &mut ViewGpu) -> Result<()> {
+    unsafe {
+        let raw = g.base.read_depth(dev)?;
+        let (near, far) = game::depth_range().unwrap_or((2.0, 100_000.0));
+        let size = (g.base.width, g.base.height);
+        upload(g, &normals(&raw, size, near, far, view_tan()))?;
+        show_upload(dev, g)
+    }
+}
+
+/// Puts a BGRA picture of the frame's size into the view's texture.
+unsafe fn upload(g: &mut ViewGpu, bgra: &[u8]) -> Result<()> {
+    unsafe {
+        let surface = g.upload.GetSurfaceLevel(0)?;
+        let mut locked = D3DLOCKED_RECT::default();
+        surface.LockRect(&mut locked, std::ptr::null(), 0)?;
+        let row = g.base.width as usize * 4;
+        for y in 0..g.base.height as usize {
+            std::ptr::copy_nonoverlapping(
+                bgra.as_ptr().add(y * row),
+                (locked.pBits as *mut u8).add(y * locked.Pitch as usize),
+                row,
+            );
+        }
+        let _ = surface.UnlockRect();
+        g.base.dev.UpdateTexture(&g.upload, &g.shown)?;
+        g.has_composite = true;
+        Ok(())
+    }
+}
+
+/// Draws the view's texture over the frame.
+unsafe fn show_upload(dev: &IDirect3DDevice9, g: &ViewGpu) -> Result<()> {
+    unsafe {
+        let back = dev.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO)?;
+        fullscreen_pass(
+            dev,
+            &back,
+            (g.base.width, g.base.height),
+            &g.shown,
+            &g.copy_shader,
+            None,
+        )
+    }
+}
+
+/// Every other frame is drawn without the skater; the pair gives the Greenscreen pass,
+/// which is shown on both (so the screen does not flicker between the two).
+unsafe fn view_greenscreen(dev: &IDirect3DDevice9, g: &mut ViewGpu, threshold: u8) -> Result<()> {
     let hidden = {
         let mut v = view_state();
         // The frame just drawn was set up by `view_hides_skater` one frame ago.
@@ -912,55 +987,94 @@ unsafe fn view_skater(dev: &IDirect3DDevice9, g: &mut ViewGpu, threshold: u8) ->
         let frame = g.base.read_color(dev)?;
         if hidden {
             if let Some(image) = g.held.take() {
-                let composite = checkered(&matte(&image, &frame, threshold), g.base.width);
-                let surface = g.upload.GetSurfaceLevel(0)?;
-                let mut locked = D3DLOCKED_RECT::default();
-                surface.LockRect(&mut locked, std::ptr::null(), 0)?;
-                let row = g.base.width as usize * 4;
-                for y in 0..g.base.height as usize {
-                    std::ptr::copy_nonoverlapping(
-                        composite.as_ptr().add(y * row),
-                        (locked.pBits as *mut u8).add(y * locked.Pitch as usize),
-                        row,
-                    );
-                }
-                let _ = surface.UnlockRect();
-                dev.UpdateTexture(&g.upload, &g.shown)?;
-                g.has_composite = true;
+                upload(g, &greenscreen(&matte(&image, &frame, threshold)))?;
             }
         } else {
             g.held = Some(frame);
         }
         if g.has_composite {
-            let back = dev.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO)?;
-            fullscreen_pass(
-                dev,
-                &back,
-                (g.base.width, g.base.height),
-                &g.shown,
-                &g.copy_shader,
-                None,
-            )?;
+            show_upload(dev, g)?;
         }
     }
     Ok(())
 }
 
-/// A BGRA image with alpha shown over a grey checkerboard, opaque.
-fn checkered(bgra: &[u8], width: u32) -> Vec<u8> {
+/// The green of the Greenscreen pass (chroma key green), BGRA.
+const KEY_GREEN: [u8; 4] = [64, 177, 0, 255];
+
+/// A BGRA image with alpha (the matte) put over the key green, opaque.
+fn greenscreen(bgra: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bgra.len());
-    for (i, px) in bgra.chunks_exact(4).enumerate() {
-        let (x, y) = (i as u32 % width, i as u32 / width);
+    for px in bgra.chunks_exact(4) {
         let a = px[3] as u32;
-        let check = if ((x / 16) + (y / 16)) % 2 == 0 {
-            0x60
-        } else {
-            0x90
-        };
         for c in 0..3 {
-            out.push(((px[c] as u32 * a + check * (255 - a)) / 255) as u8);
+            out.push(((px[c] as u32 * a + KEY_GREEN[c] as u32 * (255 - a)) / 255) as u8);
         }
         out.push(255);
+    }
+    out
+}
+
+/// Which way surfaces face, from the depth buffer (0..1 as stored, top to bottom), as BGRA:
+/// the camera's view, X to the right red, Y up green, Z towards the camera blue (each -1..1
+/// as 0..255). Each pixel takes its neighbours on the side nearer to it in depth, so edges
+/// stay clean. The sky is black.
+fn normals(raw: &[f32], (w, h): (u32, u32), near: f32, far: f32, tan_x: f32) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let tan_y = tan_x * h as f32 / w.max(1) as f32;
+    let distance = |i: usize| -> Option<f32> {
+        let z = raw[i];
+        (z < 1.0).then(|| near * far / (far - z * (far - near)))
+    };
+    let point = |x: usize, y: usize, d: f32| -> [f32; 3] {
+        let nx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+        let ny = 1.0 - (y as f32 + 0.5) / h as f32 * 2.0;
+        [nx * tan_x * d, ny * tan_y * d, -d]
+    };
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let o = &mut out[i * 4..i * 4 + 4];
+            o[3] = 255;
+            let Some(d) = distance(i) else { continue };
+            let p = point(x, y, d);
+            // Across: the neighbour nearer in depth (right, else left).
+            let side = |j: Option<usize>, jx: usize, jy: usize| {
+                j.and_then(|j| distance(j).map(|dj| (point(jx, jy, dj), (dj - d).abs())))
+            };
+            let right = side((x + 1 < w).then(|| i + 1), x + 1, y);
+            let left = side(x.checked_sub(1).map(|_| i - 1), x.wrapping_sub(1), y);
+            let up = side(y.checked_sub(1).map(|_| i - w), x, y.wrapping_sub(1));
+            let down = side((y + 1 < h).then(|| i + w), x, y + 1);
+            let across = match (right, left) {
+                (Some(r), Some(l)) if l.1 < r.1 => sub(p, l.0),
+                (Some(r), _) => sub(r.0, p),
+                (None, Some(l)) => sub(p, l.0),
+                _ => continue,
+            };
+            let upward = match (up, down) {
+                (Some(u), Some(dn)) if dn.1 < u.1 => sub(p, dn.0),
+                (Some(u), _) => sub(u.0, p),
+                (None, Some(dn)) => sub(p, dn.0),
+                _ => continue,
+            };
+            let n = [
+                across[1] * upward[2] - across[2] * upward[1],
+                across[2] * upward[0] - across[0] * upward[2],
+                across[0] * upward[1] - across[1] * upward[0],
+            ];
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if !(len > 0.0) {
+                continue;
+            }
+            let byte = |v: f32| ((v / len * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            // BGRA
+            o[0] = byte(n[2]);
+            o[1] = byte(n[1]);
+            o[2] = byte(n[0]);
+        }
     }
     out
 }
@@ -1024,7 +1138,67 @@ struct Gpu {
     /// its copy in system memory.
     target: IDirect3DSurface9,
     system: IDirect3DSurface9,
-    depth: Option<DepthGpu>,
+    /// Whom the shared readable depth buffer is held for (see `depth_acquire`).
+    depth: Option<u8>,
+}
+
+// The readable depth buffer, shared by whoever needs it: a capture, a view, the lens.
+pub const DEPTH_CAPTURE: u8 = 1;
+pub const DEPTH_VIEW: u8 = 2;
+pub const DEPTH_LOOK: u8 = 4;
+
+struct SharedDepth {
+    gpu: DepthGpu,
+    users: u8,
+}
+
+unsafe impl Send for SharedDepth {}
+
+static DEPTH: Mutex<Option<SharedDepth>> = Mutex::new(None);
+
+fn shared_depth() -> std::sync::MutexGuard<'static, Option<SharedDepth>> {
+    DEPTH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Makes the game draw its depth into a buffer that can be read, for `user` (one of the
+/// DEPTH_ bits), from the next frame on.
+pub unsafe fn depth_acquire(dev: &IDirect3DDevice9, user: u8) -> Result<()> {
+    let mut guard = shared_depth();
+    if guard.is_none() {
+        let back = unsafe { dev.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO) }
+            .context("no back buffer")?;
+        let mut desc = D3DSURFACE_DESC::default();
+        unsafe { back.GetDesc(&mut desc)? };
+        *guard = Some(SharedDepth {
+            gpu: unsafe { DepthGpu::new(dev, desc.Width, desc.Height)? },
+            users: 0,
+        });
+    }
+    guard.as_mut().unwrap().users |= user;
+    Ok(())
+}
+
+/// `user` no longer needs the depth buffer: given back to the game when nobody does.
+pub fn depth_release(dev: &IDirect3DDevice9, user: u8) {
+    let mut guard = shared_depth();
+    if let Some(d) = guard.as_mut() {
+        d.users &= !user;
+        if d.users == 0 {
+            guard.take().unwrap().gpu.release(dev);
+        }
+    }
+}
+
+/// The readable depth texture, while someone holds it.
+pub fn with_depth<R>(f: impl FnOnce(&IDirect3DTexture9) -> R) -> Option<R> {
+    shared_depth().as_ref().map(|d| f(&d.gpu.texture))
+}
+
+/// The device is going away: the depth buffer with it, for everyone.
+fn depth_forget(dev: &IDirect3DDevice9) {
+    if let Some(d) = shared_depth().take() {
+        d.gpu.release(dev);
+    }
 }
 
 // Only used on the game's render thread (the hooks); kept in a static for that thread.
@@ -1041,7 +1215,7 @@ struct DepthGpu {
 }
 
 impl Gpu {
-    unsafe fn new(dev: &IDirect3DDevice9, depth: bool) -> Result<Self> {
+    unsafe fn new(dev: &IDirect3DDevice9, depth: Option<u8>) -> Result<Self> {
         unsafe {
             let back = dev
                 .GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO)
@@ -1076,11 +1250,9 @@ impl Gpu {
                 std::ptr::null_mut(),
             )
             .context("could not create a capture surface")?;
-            let depth = if depth {
-                Some(DepthGpu::new(dev, desc.Width, desc.Height)?)
-            } else {
-                None
-            };
+            if let Some(user) = depth {
+                depth_acquire(dev, user)?;
+            }
             log::info!(
                 "[capture] {}x{} {:?}{}",
                 desc.Width,
@@ -1124,9 +1296,14 @@ impl Gpu {
 
     /// The depth of the frame just drawn (0..1 as stored), top to bottom.
     unsafe fn read_depth(&mut self, dev: &IDirect3DDevice9) -> Result<Vec<f32>> {
-        let Some(d) = &self.depth else {
+        if self.depth.is_none() {
+            bail!("depth is not set up")
+        }
+        let guard = shared_depth();
+        let Some(shared) = guard.as_ref() else {
             bail!("depth is not set up")
         };
+        let d = &shared.gpu;
         unsafe {
             fullscreen_pass(
                 dev,
@@ -1148,8 +1325,8 @@ impl Gpu {
     }
 
     fn release(self) {
-        if let Some(d) = self.depth {
-            d.release(&self.dev);
+        if let Some(user) = self.depth {
+            depth_release(&self.dev, user);
         }
     }
 }
@@ -1694,7 +1871,7 @@ mod tests {
     #[test]
     fn steps_go_through_both_passes() {
         let s = Settings {
-            world: true,
+            greenscreen: true,
             ..Default::default()
         };
         let a = Step {
@@ -1740,6 +1917,45 @@ mod tests {
         assert_eq!(m[3], 0);
         assert_eq!(m[7], 255);
         assert_eq!(&m[4..7], &[200, 50, 50]);
+    }
+
+    #[test]
+    fn greenscreen_keeps_the_skater_over_green() {
+        let m = [200, 50, 50, 255, 9, 9, 9, 0];
+        assert_eq!(greenscreen(&m), [200, 50, 50, 255, 64, 177, 0, 255]);
+    }
+
+    #[test]
+    fn a_wall_facing_the_camera_is_blue() {
+        let (near, far) = (2.0f32, 10_000.0f32);
+        let z = far / (far - near) * (1.0 - near / 500.0);
+        let n = normals(&[z; 16], (4, 4), near, far, 1.0);
+        // The middle pixels face the camera: Z (blue) up, X and Y in the middle.
+        let px = &n[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4];
+        assert!(px[0] > 250 && (px[1] as i32 - 128).abs() < 3 && (px[2] as i32 - 128).abs() < 3, "{px:?}");
+        // The sky is black.
+        assert_eq!(&normals(&[1.0; 4], (2, 2), near, far, 1.0)[..3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn a_floor_faces_up() {
+        // A floor below the camera, looking straight ahead: farther towards the top of the
+        // picture. Rows of the picture: the camera height 100 below, so d = 100 / ny / tan.
+        let (near, far, tan) = (2.0f32, 100_000.0f32, 1.0f32);
+        let (w, h) = (8usize, 8usize);
+        let mut raw = vec![1.0f32; w * h];
+        for y in h / 2..h {
+            let ny = (y as f32 + 0.5) / h as f32 * 2.0 - 1.0; // below the middle
+            let d = 100.0 / (ny * tan);
+            let z = far / (far - near) * (1.0 - near / d);
+            for x in 0..w {
+                raw[y * w + x] = z;
+            }
+        }
+        let n = normals(&raw, (w as u32, h as u32), near, far, tan);
+        let px = &n[(6 * w + 4) * 4..(6 * w + 4) * 4 + 4];
+        // Y (green) up, X in the middle.
+        assert!(px[1] > 250 && (px[2] as i32 - 128).abs() < 3, "{px:?}");
     }
 
     #[test]

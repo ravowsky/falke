@@ -5,6 +5,7 @@ mod dx_hooks;
 mod falke;
 mod game;
 mod logger;
+mod look;
 mod math;
 mod replay;
 mod thaw;

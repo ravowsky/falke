@@ -15,7 +15,7 @@ use crate::{
     camera::{CameraPath, CameraPose, Keyframe, OrbitCamera, fov_approx_eq},
     capture,
     falke::version_string,
-    game,
+    game, look,
     math::Vec3,
     replay::{LoadedReplay, ReplayState},
     video,
@@ -409,6 +409,10 @@ pub struct UiSystem {
     pub capture: video::Settings,
     /// Why the last capture could not start.
     capture_error: Option<String>,
+    /// The lens: its view, depth of field, flare and dirt.
+    pub look: look::Look,
+    /// Where the depth of field last focused (game units).
+    last_focus: f32,
     /// Whether ffmpeg was found (checked when the Capture window first opens).
     ffmpeg: Option<bool>,
 }
@@ -440,6 +444,8 @@ impl Default for UiSystem {
             capture: video::Settings::default(),
             capture_error: None,
             ffmpeg: None,
+            look: look::Look::default(),
+            last_focus: 300.0,
         }
     }
 }
@@ -592,6 +598,7 @@ impl UiSystem {
                 game::set_camera(&pose);
             }
         }
+        self.update_look(frame.as_ref());
 
         self.shown_bones = frame.as_ref().map(game::skater_bones).unwrap_or_default();
 
@@ -604,6 +611,70 @@ impl UiSystem {
         }
 
         frame
+    }
+
+    /// Hands the lens its settings, and the freecam its view and focus for this frame.
+    fn update_look(&mut self, frame: Option<&ReplayState>) {
+        look::set_look(&self.look);
+        if !game::in_freecam() || capture::is_recording() {
+            return;
+        }
+        if let Some(fov) = look::render_fov(&self.look) {
+            game::set_fov(fov);
+        }
+        let dof = &self.look.dof;
+        if dof.enabled {
+            let focus = match dof.focus {
+                look::FocusMode::Distance => dof.focus_distance,
+                look::FocusMode::Skater => {
+                    let skater = skater_position(frame).or_else(|| {
+                        (self.camera_mode == CameraMode::Orbit).then(|| self.orbit.pivot(None))
+                    });
+                    match (skater, game::camera()) {
+                        // The skater's middle, not its feet.
+                        (Some(s), Some(c)) => {
+                            let (s, c) = (s.to_array(), c.position.to_array());
+                            let d = [s[0] - c[0], s[1] + 36.0 - c[1], s[2] - c[2]];
+                            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                        }
+                        _ => self.last_focus,
+                    }
+                }
+            };
+            self.last_focus = focus.max(1.0);
+            look::set_focus(self.last_focus);
+        }
+    }
+
+    pub fn update_lens(&mut self, ctx: &eguiContext) {
+        egui::Window::new("Lens")
+            .default_pos(egui::pos2(320.0, 120.0))
+            .default_width(280.0)
+            .default_open(false)
+            .collapsible(true)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let l = &mut self.look;
+                if let Some(e) = look::error() {
+                    ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e);
+                }
+                egui::CollapsingHeader::new("Lens")
+                    .default_open(true)
+                    .show(ui, |ui| lens_ui(ui, &mut l.lens));
+                egui::CollapsingHeader::new("Depth of field")
+                    .default_open(false)
+                    .show(ui, |ui| dof_ui(ui, &mut l.dof, l.lens.enabled));
+                egui::CollapsingHeader::new("Lens flare")
+                    .default_open(false)
+                    .show(ui, |ui| flare_ui(ui, &mut l.flare));
+                egui::CollapsingHeader::new("Lens dirt")
+                    .default_open(false)
+                    .show(ui, |ui| dirt_ui(ui, &mut l.dirt));
+                ui.separator();
+                if ui.button("Reset all").clicked() {
+                    *l = look::Look::default();
+                }
+            });
     }
 
     /// The bone camera's pose for the replay frame shown now.
@@ -1183,10 +1254,13 @@ impl UiSystem {
                             .on_hover_text("16-bit PNGs, black near, white at the distance below");
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut c.world, "World")
-                            .on_hover_text("Drawn again without the skater");
-                        ui.checkbox(&mut c.skater, "Skater").on_hover_text(
-                            "The image with alpha: only where it differs from World",
+                        ui.checkbox(&mut c.normals, "Normals").on_hover_text(
+                            "Which way each surface faces, from the depth: X right (red), \
+                             Y up (green), Z toward the camera (blue)",
+                        );
+                        ui.checkbox(&mut c.greenscreen, "Greenscreen").on_hover_text(
+                            "The skater alone over green (the frame is drawn a second time \
+                             without the skater to find it)",
                         );
                     });
                     if c.depth {
@@ -1199,9 +1273,9 @@ impl UiSystem {
                             );
                         });
                     }
-                    if c.skater {
+                    if c.greenscreen {
                         ui.horizontal(|ui| {
-                            ui.label("Skater threshold");
+                            ui.label("Key threshold");
                             ui.add(DragValue::new(&mut c.matte_threshold).range(0..=128));
                         });
                     }
@@ -1961,6 +2035,7 @@ pub fn ui_render_loop(ctx: &eguiContext, _i: &mut i32) {
         if replay_available {
             ui.update_capture(ctx);
         }
+        ui.update_lens(ctx);
     }
 
     // We don't want to autofocus any text inputs.
@@ -2115,4 +2190,193 @@ mod tests {
         // An untaken time is left alone.
         assert_eq!(timeline.free_time_at(10.0), 10.0);
     }
+}
+
+fn slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> egui::Response {
+    ui.add(egui::Slider::new(v, range).text(label))
+}
+
+fn color_row(ui: &mut egui::Ui, label: &str, c: &mut [f32; 3]) {
+    ui.horizontal(|ui| {
+        ui.color_edit_button_rgb(c);
+        ui.label(label);
+    });
+}
+
+fn lens_ui(ui: &mut egui::Ui, l: &mut look::LensSettings) {
+    ui.checkbox(&mut l.enabled, "On");
+    ui.add_enabled_ui(l.enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (i, p) in look::LENS_PRESETS.iter().enumerate() {
+                if ui.small_button(p.0).clicked() {
+                    l.apply_preset(i);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut l.projection, look::Projection::Rectilinear, "Rectilinear");
+            ui.selectable_value(&mut l.projection, look::Projection::Fisheye, "Fisheye");
+        });
+        match l.projection {
+            look::Projection::Rectilinear => {
+                ui.add(
+                    egui::Slider::new(&mut l.focal_length, 14.0..=135.0)
+                        .logarithmic(true)
+                        .suffix(" mm")
+                        .text("Focal length"),
+                )
+                .on_hover_text("On a full-frame camera (36 mm across)");
+                ui.checkbox(&mut l.sets_fov, "Sets the view")
+                    .on_hover_text(format!(
+                        "The freecam draws {:.1}° across, as the focal length gives",
+                        look::fov_of(l.focal_length)
+                    ));
+            }
+            look::Projection::Fisheye => {
+                ui.add(
+                    egui::Slider::new(&mut l.fisheye_fov, 100.0..=220.0)
+                        .suffix("°")
+                        .text("View"),
+                );
+                ui.checkbox(&mut l.circular, "Circular")
+                    .on_hover_text("The whole circle in the picture, black round it");
+                ui.label("The game draws at most 150° across: the edges stretch past that.");
+            }
+        }
+        slider(ui, "Distortion", &mut l.distortion, -1.0..=1.0);
+        ui.label("  barrel above 0, pincushion below");
+        slider(ui, "Colour fringing", &mut l.chromatic, 0.0..=1.0);
+        slider(ui, "Vignette", &mut l.vignette, 0.0..=1.0);
+    });
+}
+
+fn dof_ui(ui: &mut egui::Ui, d: &mut look::DofSettings, lens_on: bool) {
+    ui.checkbox(&mut d.enabled, "On");
+    ui.add_enabled_ui(d.enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Focus on");
+            ui.selectable_value(&mut d.focus, look::FocusMode::Skater, "Skater");
+            ui.selectable_value(&mut d.focus, look::FocusMode::Distance, "Distance");
+        });
+        if d.focus == look::FocusMode::Distance {
+            ui.add(
+                egui::Slider::new(&mut d.focus_distance, 10.0..=20000.0)
+                    .logarithmic(true)
+                    .text("Distance"),
+            )
+            .on_hover_text("Game units (inches)");
+        }
+        ui.add(
+            egui::Slider::new(&mut d.aperture, 1.0..=22.0)
+                .logarithmic(true)
+                .prefix("f/")
+                .text("Aperture"),
+        );
+        ui.checkbox(&mut d.follow_lens, "Focal length from the lens")
+            .on_hover_text("The Lens's focal length, when the lens is on");
+        if !(d.follow_lens && lens_on) {
+            ui.add(
+                egui::Slider::new(&mut d.focal_length, 14.0..=300.0)
+                    .logarithmic(true)
+                    .suffix(" mm")
+                    .text("Focal length"),
+            );
+        }
+        slider(ui, "Amount", &mut d.amount, 0.0..=4.0);
+        slider(ui, "Largest blur", &mut d.max_size, 0.002..=0.08);
+        ui.add(egui::Slider::new(&mut d.blades, 0..=9).text("Blades (0 round)"));
+        slider(ui, "Bokeh highlights", &mut d.highlights, 0.0..=4.0);
+        ui.add(egui::Slider::new(&mut d.quality, 16..=160).text("Samples"));
+    });
+}
+
+fn flare_ui(ui: &mut egui::Ui, f: &mut look::FlareSettings) {
+    ui.checkbox(&mut f.enabled, "On");
+    ui.add_enabled_ui(f.enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("From");
+            ui.selectable_value(&mut f.source, look::FlareSource::Auto, "Brightest lights");
+            ui.selectable_value(&mut f.source, look::FlareSource::Point, "A point");
+        });
+        match f.source {
+            look::FlareSource::Auto => {
+                ui.add(egui::Slider::new(&mut f.auto_lights, 1..=4).text("Lights"));
+                slider(ui, "Brighter than", &mut f.auto_threshold, 0.3..=0.99);
+                slider(ui, "Apart", &mut f.auto_separation, 0.02..=0.5);
+                ui.checkbox(&mut f.light_color, "Each light's own colour");
+            }
+            look::FlareSource::Point => {
+                slider(ui, "Across", &mut f.point[0], 0.0..=1.0);
+                slider(ui, "Down", &mut f.point[1], 0.0..=1.0);
+            }
+        }
+        if !(f.light_color && f.source == look::FlareSource::Auto) {
+            color_row(ui, "Colour", &mut f.color);
+        }
+        slider(ui, "Intensity", &mut f.intensity, 0.0..=4.0);
+        ui.separator();
+        slider(ui, "Glow", &mut f.glow, 0.0..=2.0);
+        slider(ui, "Glow size", &mut f.glow_size, 0.01..=0.5);
+        ui.add(egui::Slider::new(&mut f.rays, 0..=16).text("Rays"));
+        slider(ui, "Ray amount", &mut f.ray_amount, 0.0..=2.0);
+        slider(ui, "Ray length", &mut f.ray_length, 0.02..=1.0);
+        slider(ui, "Ray rotation", &mut f.ray_rotation, 0.0..=180.0);
+        slider(ui, "Ray sharpness", &mut f.ray_sharpness, 0.0..=1.0);
+        slider(ui, "Streak", &mut f.streak, 0.0..=2.0);
+        slider(ui, "Streak length", &mut f.streak_length, 0.05..=2.0);
+        color_row(ui, "Streak colour", &mut f.streak_color);
+        ui.add(egui::Slider::new(&mut f.ghosts, 0..=12).text("Ghosts"));
+        slider(ui, "Ghost amount", &mut f.ghost_amount, 0.0..=1.0);
+        slider(ui, "Ghost size", &mut f.ghost_size, 0.005..=0.2);
+        slider(ui, "Ghost spacing", &mut f.ghost_spacing, 0.05..=0.6);
+        slider(ui, "Ghost rainbow", &mut f.ghost_rainbow, 0.0..=1.0);
+        slider(ui, "Halo", &mut f.halo, 0.0..=1.0);
+        slider(ui, "Halo radius", &mut f.halo_radius, 0.05..=0.8);
+        slider(ui, "Halo rainbow", &mut f.halo_rainbow, 0.0..=1.0);
+    });
+}
+
+fn dirt_ui(ui: &mut egui::Ui, d: &mut look::DirtSettings) {
+    ui.checkbox(&mut d.enabled, "On");
+    ui.add_enabled_ui(d.enabled, |ui| {
+        egui::ComboBox::from_label("Style")
+            .selected_text(d.style.label())
+            .show_ui(ui, |ui| {
+                for s in look::DirtStyle::ALL {
+                    ui.selectable_value(&mut d.style, s, s.label());
+                }
+            });
+        if d.style == look::DirtStyle::Image {
+            ui.horizontal(|ui| {
+                ui.label("PNG");
+                ui.add(egui::TextEdit::singleline(&mut d.image_path).desired_width(190.0))
+                    .on_hover_text("A full path. Light dirt on black, as lens dirt textures are");
+            });
+            slider(ui, "Rotation", &mut d.image_rotation, -180.0..=180.0);
+            slider(ui, "Scale", &mut d.image_scale, 0.25..=4.0);
+        } else {
+            slider(ui, "Density", &mut d.density, 0.0..=1.0);
+            slider(ui, "Size", &mut d.size, 0.25..=4.0);
+            slider(ui, "Softness", &mut d.softness, 0.0..=1.0);
+            ui.add(egui::DragValue::new(&mut d.seed).prefix("Seed "));
+        }
+        ui.horizontal(|ui| {
+            ui.label("Blend");
+            ui.selectable_value(&mut d.blend, look::DirtBlend::Add, "Add");
+            ui.selectable_value(&mut d.blend, look::DirtBlend::Screen, "Screen");
+            ui.selectable_value(&mut d.blend, look::DirtBlend::Lighten, "Lighten");
+        });
+        slider(ui, "Amount", &mut d.amount, 0.0..=4.0);
+        slider(ui, "Lit above", &mut d.threshold, 0.0..=0.95)
+            .on_hover_text("How bright the picture must be to light the dirt");
+        slider(ui, "Spread", &mut d.spread, 0.0..=1.0);
+        color_row(ui, "Tint", &mut d.tint);
+        slider(ui, "Lit by the flare", &mut d.flare_light, 0.0..=4.0);
+        slider(ui, "Flare reach", &mut d.flare_spread, 0.05..=1.0);
+    });
 }

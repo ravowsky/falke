@@ -103,6 +103,10 @@ fn hk_present(
             let _ = final_image::connect();
         });
 
+        // The lens (depth of field, flare, dirt, distortion) over the game's frame, so a
+        // capture has it and the overlay doesn't.
+        crate::look::on_present(&dev);
+
         // Read the frame for a running capture before the overlay is drawn on it.
         video::on_present(&dev);
 
@@ -120,7 +124,7 @@ fn hk_reset(
     presentation_parameters: *const D3DPRESENT_PARAMETERS,
 ) -> HRESULT {
     unsafe {
-        video::on_reset();
+        video::on_reset(&dev);
         if let Some(cell) = APP.get() {
             cell.0.lock().unwrap().pre_reset();
         }
