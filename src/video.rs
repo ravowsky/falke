@@ -1164,6 +1164,24 @@ fn shared_depth() -> std::sync::MutexGuard<'static, Option<SharedDepth>> {
 /// DEPTH_ bits), from the next frame on.
 pub unsafe fn depth_acquire(dev: &IDirect3DDevice9, user: u8) -> Result<()> {
     let mut guard = shared_depth();
+    // A depth buffer read in place that the game (reTHAWed) has since made again: follow it.
+    if let Some(d) = guard.as_ref().filter(|d| d.gpu.borrowed) {
+        let bound = unsafe { dev.GetDepthStencilSurface() }.ok();
+        let moved = bound.is_some_and(|b| {
+            let mut desc = D3DSURFACE_DESC::default();
+            b.as_raw() != d.gpu.surface.as_raw()
+                && unsafe { b.GetDesc(&mut desc) }.is_ok()
+                && desc.Format == INTZ
+                && unsafe { texture_of(&b) }.is_some()
+        });
+        if moved {
+            let users = d.users;
+            guard.take();
+            drop(guard);
+            unsafe { depth_acquire(dev, users)? };
+            guard = shared_depth();
+        }
+    }
     if guard.is_none() {
         let back = unsafe { dev.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO) }
             .context("no back buffer")?;
@@ -1189,6 +1207,14 @@ pub fn depth_release(dev: &IDirect3DDevice9, user: u8) {
     }
 }
 
+/// The texture a surface is a level of, if it is one.
+unsafe fn texture_of(surface: &IDirect3DSurface9) -> Option<IDirect3DTexture9> {
+    use windows::core::Interface;
+    let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
+    unsafe { surface.GetContainer(&IDirect3DTexture9::IID, &mut out) }.ok()?;
+    (!out.is_null()).then(|| unsafe { IDirect3DTexture9::from_raw(out) })
+}
+
 /// The readable depth texture, while someone holds it.
 pub fn with_depth<R>(f: impl FnOnce(&IDirect3DTexture9) -> R) -> Option<R> {
     shared_depth().as_ref().map(|d| f(&d.gpu.texture))
@@ -1212,6 +1238,8 @@ struct DepthGpu {
     target: IDirect3DSurface9,
     system: IDirect3DSurface9,
     shader: IDirect3DPixelShader9,
+    /// The game's own depth buffer was readable already and is read in place.
+    borrowed: bool,
 }
 
 impl Gpu {
@@ -1363,6 +1391,26 @@ impl DepthGpu {
                 .context("the game has no depth buffer bound")?;
             let mut desc = D3DSURFACE_DESC::default();
             game.GetDesc(&mut desc)?;
+
+            // Already readable (reTHAWed makes the game's depth buffer an INTZ texture for
+            // its own effects: ambient occlusion, motion blur): read it where it is. Swapping
+            // in ours would leave reTHAWed's texture holding the last frame for good.
+            if desc.Format == INTZ && desc.MultiSampleType == D3DMULTISAMPLE_NONE {
+                if let Some(texture) = texture_of(&game) {
+                    log::info!("[capture] the game's depth buffer is readable: shared, not swapped");
+                    return Ok(Self {
+                        texture,
+                        surface: game.clone(),
+                        game,
+                        target: Self::depth_target(dev, width, height)?,
+                        system: Self::depth_system(dev, width, height)?,
+                        shader: dev
+                            .CreatePixelShader(COPY_SHADER.as_ptr())
+                            .context("could not create the depth shader")?,
+                        borrowed: true,
+                    });
+                }
+            }
             if desc.MultiSampleType != D3DMULTISAMPLE_NONE {
                 bail!("the game's depth buffer is multisampled (anti-aliasing on): no Depth pass");
             }
@@ -1387,28 +1435,8 @@ impl DepthGpu {
             .context("could not create a readable depth buffer")?;
             let texture = texture.context("no depth texture")?;
             let surface = texture.GetSurfaceLevel(0)?;
-            let mut target = None;
-            dev.CreateRenderTarget(
-                width,
-                height,
-                D3DFMT_R32F,
-                D3DMULTISAMPLE_NONE,
-                0,
-                false,
-                &mut target,
-                std::ptr::null_mut(),
-            )
-            .context("could not create a depth target")?;
-            let mut system = None;
-            dev.CreateOffscreenPlainSurface(
-                width,
-                height,
-                D3DFMT_R32F,
-                D3DPOOL_SYSTEMMEM,
-                &mut system,
-                std::ptr::null_mut(),
-            )
-            .context("could not create a depth surface")?;
+            let target = Self::depth_target(dev, width, height)?;
+            let system = Self::depth_system(dev, width, height)?;
             let shader = dev
                 .CreatePixelShader(COPY_SHADER.as_ptr())
                 .context("could not create the depth shader")?;
@@ -1422,14 +1450,61 @@ impl DepthGpu {
                 texture,
                 surface,
                 game,
-                target: target.context("no depth target")?,
-                system: system.context("no depth surface")?,
+                target,
+                system,
                 shader,
+                borrowed: false,
             })
         }
     }
 
+    unsafe fn depth_target(
+        dev: &IDirect3DDevice9,
+        width: u32,
+        height: u32,
+    ) -> Result<IDirect3DSurface9> {
+        let mut target = None;
+        unsafe {
+            dev.CreateRenderTarget(
+                width,
+                height,
+                D3DFMT_R32F,
+                D3DMULTISAMPLE_NONE,
+                0,
+                false,
+                &mut target,
+                std::ptr::null_mut(),
+            )
+        }
+        .context("could not create a depth target")?;
+        target.context("no depth target")
+    }
+
+    unsafe fn depth_system(
+        dev: &IDirect3DDevice9,
+        width: u32,
+        height: u32,
+    ) -> Result<IDirect3DSurface9> {
+        let mut system = None;
+        unsafe {
+            dev.CreateOffscreenPlainSurface(
+                width,
+                height,
+                D3DFMT_R32F,
+                D3DPOOL_SYSTEMMEM,
+                &mut system,
+                std::ptr::null_mut(),
+            )
+        }
+        .context("could not create a depth surface")?;
+        system.context("no depth surface")
+    }
+
     fn release(self, dev: &IDirect3DDevice9) {
+        if self.borrowed {
+            // The game's own (and reTHAWed's): nothing was swapped.
+            return;
+        }
         *DEPTH_SWAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Give the game its own depth buffer back if ours is still bound.
         unsafe {
