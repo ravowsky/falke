@@ -53,6 +53,12 @@ pub struct LensSettings {
     pub fisheye_fov: f32,
     /// Fisheye: the whole circle in the picture's height, black round it.
     pub circular: bool,
+    /// Fisheye: the widest view (degrees across) the game is asked to draw. A wider one
+    /// covers more of the picture, but the middle is then made of fewer of its pixels
+    /// (blown up, pixelated); past it the edges stretch.
+    pub fisheye_max_view: f32,
+    /// Smooth the game's jagged edges before the lens enlarges them (fisheye).
+    pub smooth_edges: bool,
     /// -1 pincushion to 1 barrel.
     pub distortion: f32,
     /// 0 to 1: colour fringes toward the edges.
@@ -70,6 +76,8 @@ impl Default for LensSettings {
             sets_fov: true,
             fisheye_fov: 160.0,
             circular: false,
+            fisheye_max_view: 150.0,
+            smooth_edges: true,
             distortion: 0.03,
             chromatic: 0.1,
             vignette: 0.15,
@@ -415,9 +423,20 @@ pub fn render_fov(look: &Look) -> Option<f32> {
     match l.projection {
         Projection::Rectilinear => l.sets_fov.then(|| fov_of(l.focal_length)),
         Projection::Fisheye => {
-            Some((2.0 * fisheye_render_tan(l, aspect()).atan()).to_degrees().min(150.0))
+            Some((2.0 * fisheye_render_tan(l, aspect()).atan()).to_degrees())
         }
     }
+}
+
+/// How much a fisheye enlarges the game's picture in the middle (1: pixel for pixel).
+pub fn fisheye_center_zoom(l: &LensSettings) -> f32 {
+    let aspect = aspect();
+    let unit = if l.circular { aspect } else { 1.0 };
+    let half = l.fisheye_fov.clamp(60.0, 220.0).to_radians() * 0.5;
+    // Near the middle the angle is r / unit * 2 sin(half / 2); the game's picture puts it
+    // at tan(angle) / render tan.
+    let angle_per_r = 2.0 * (half * 0.5).sin() / unit;
+    fisheye_render_tan(l, aspect) / angle_per_r
 }
 
 /// The fisheye's angle (radians) at a point of the picture (in half widths from the
@@ -434,9 +453,9 @@ fn fisheye_angle(l: &LensSettings, point: [f32; 2], aspect: f32) -> Option<f32> 
 }
 
 /// tan(half the view across) the game must draw for the fisheye to cover the picture (at
-/// most 75 degrees off the middle).
+/// most `fisheye_max_view` across).
 fn fisheye_render_tan(l: &LensSettings, aspect: f32) -> f32 {
-    const MAX_HALF: f32 = 75.0 * std::f32::consts::PI / 180.0;
+    let max_half = (l.fisheye_max_view.clamp(60.0, 150.0) * 0.5).to_radians();
     let (mut need_x, mut need_y) = (0.01f32, 0.01f32);
     const STEPS: i32 = 32;
     for j in 0..=STEPS {
@@ -450,12 +469,12 @@ fn fisheye_render_tan(l: &LensSettings, aspect: f32) -> f32 {
             if r <= 0.0 {
                 continue;
             }
-            let t = angle.min(MAX_HALF).tan();
+            let t = angle.min(max_half).tan();
             need_x = need_x.max(t * (p[0] / r).abs());
             need_y = need_y.max(t * (p[1] / r).abs());
         }
     }
-    need_x.max(need_y / aspect.max(0.01)).min(MAX_HALF.tan())
+    need_x.max(need_y / aspect.max(0.01)).min(max_half.tan())
 }
 
 // Shaders
@@ -742,11 +761,65 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
 }
 "#;
 
+/// Smooths jagged edges (FXAA, the simple kind) before the lens enlarges them.
+const SMOOTH_SHADER: &str = r#"
+sampler2D frame : register(s0);
+float4 k0 : register(c0); // a pixel (uv)
+float3 at(float2 uv) { return tex2Dlod(frame, float4(uv, 0.0, 0.0)).rgb; }
+float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+float4 main(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 t = k0.xy;
+    float3 m = at(uv);
+    float lNW = luma(at(uv + t * float2(-1.0, -1.0)));
+    float lNE = luma(at(uv + t * float2(1.0, -1.0)));
+    float lSW = luma(at(uv + t * float2(-1.0, 1.0)));
+    float lSE = luma(at(uv + t * float2(1.0, 1.0)));
+    float lM = luma(m);
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    if (lMax - lMin < max(0.0312, lMax * 0.125))
+        return float4(m, 1.0);
+    float2 dir = float2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+    float reduce = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
+    float scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * scale, -8.0, 8.0) * t;
+    float3 a = 0.5 * (at(uv + dir * (1.0 / 3.0 - 0.5)) + at(uv + dir * (2.0 / 3.0 - 0.5)));
+    float3 b = a * 0.5 + 0.25 * (at(uv - dir * 0.5) + at(uv + dir * 0.5));
+    float lB = luma(b);
+    return float4((lB < lMin || lB > lMax) ? a : b, 1.0);
+}
+"#;
+
 const LENS_SHADER: &str = r#"
 sampler2D frame : register(s0);
 float4 k0 : register(c0); // aspect (height / width), projection (0 rectilinear, 1 fisheye), bend, fit
 float4 k1 : register(c1); // fisheye: half its view, tan(half the view the game drew), circular; chromatic
-float4 k2 : register(c2); // vignette, a pixel (uv across), 0, 0
+float4 k2 : register(c2); // vignette, a pixel (uv across), texture size
+float4 k3 : register(c3); // 1 / texture size, 0, 0
+
+// Catmull-Rom from 5 bilinear taps: where the lens enlarges the picture (a fisheye's
+// middle) it stays smooth, where bilinear shows each source pixel as a soft square
+float3 sharp(float2 uv)
+{
+    float2 pos = uv * k2.zw;
+    float2 tc1 = floor(pos - 0.5) + 0.5;
+    float2 f = pos - tc1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 tc0 = (tc1 - 1.0) * k3.xy;
+    float2 tc3 = (tc1 + 2.0) * k3.xy;
+    float2 tc12 = (tc1 + w2 / w12) * k3.xy;
+    float3 c = tex2Dlod(frame, float4(tc12.x, tc0.y, 0.0, 0.0)).rgb * (w12.x * w0.y)
+             + tex2Dlod(frame, float4(tc0.x, tc12.y, 0.0, 0.0)).rgb * (w0.x * w12.y)
+             + tex2Dlod(frame, float4(tc12, 0.0, 0.0)).rgb * (w12.x * w12.y)
+             + tex2Dlod(frame, float4(tc3.x, tc12.y, 0.0, 0.0)).rgb * (w3.x * w12.y)
+             + tex2Dlod(frame, float4(tc12.x, tc3.y, 0.0, 0.0)).rgb * (w12.x * w3.y);
+    return max(c / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
+}
 
 // where to read for a point (half widths from the middle, y the same units), and how much of it is there
 float3 source(float2 p)
@@ -764,8 +837,7 @@ float3 source(float2 p)
     float theta = 2.0 * asin(min(s, 0.9999));
     float2 direction = r > 0.0 ? p / r : float2(0.0, 0.0);
     float2 q = direction * tan(min(theta, 1.5533)) / k1.y;
-    float2 edge = abs(q) / float2(1.0, aspect);
-    shown *= 1.0 - smoothstep(0.995, 1.0, max(edge.x, edge.y));
+    // past what the game drew: its edge, stretched (the sampler clamps)
     return float3(0.5 + 0.5 * q.x, 0.5 + 0.5 * q.y / aspect, shown);
 }
 float4 main(float2 uv : TEXCOORD0) : COLOR
@@ -776,8 +848,11 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float3 r = source(p * (1.0 + spread));
     float3 g = source(p);
     float3 b = source(p * (1.0 - spread));
-    float3 color = float3(tex2Dlod(frame, float4(r.xy, 0.0, 0.0)).r * r.z, tex2Dlod(frame, float4(g.xy, 0.0, 0.0)).g * g.z,
-                          tex2Dlod(frame, float4(b.xy, 0.0, 0.0)).b * b.z);
+    float3 color;
+    if (k1.w > 0.0)
+        color = float3(sharp(r.xy).r * r.z, sharp(g.xy).g * g.z, sharp(b.xy).b * b.z);
+    else
+        color = sharp(g.xy) * g.z;
     // the corners darker (as cos^4 of a wide lens's angle, eased)
     float corner = dot(p, p) / (1.0 + aspect * aspect);
     color *= lerp(1.0, saturate(1.0 - corner * corner * 1.2) * (1.0 - 0.35 * corner), k2.x);
@@ -867,6 +942,7 @@ struct Shaders {
     dof: IDirect3DPixelShader9,
     composite: IDirect3DPixelShader9,
     lens: IDirect3DPixelShader9,
+    smooth: IDirect3DPixelShader9,
 }
 
 struct DirtImage {
@@ -922,6 +998,7 @@ impl Gpu {
                 dof: ps(DOF_SHADER, "depth of field")?,
                 composite: ps(COMPOSITE_SHADER, "flare and dirt")?,
                 lens: ps(LENS_SHADER, "lens")?,
+                smooth: ps(SMOOTH_SHADER, "edge smoothing")?,
             };
             let g64 = Target::new(dev, width.div_ceil(64), height.div_ceil(64))?;
             let mut system = None;
@@ -1159,6 +1236,23 @@ unsafe fn draw_all(
             current = Some(i);
         }
 
+        // The game's jagged edges smoothed before a fisheye enlarges them.
+        if look.lens_draws()
+            && look.lens.projection == Projection::Fisheye
+            && look.lens.smooth_edges
+        {
+            let i = next(current);
+            draw(
+                dev,
+                &g.work[i],
+                &g.shaders,
+                &g.shaders.smooth,
+                &[(0, &src!().texture, true)],
+                &[[1.0 / w, 1.0 / h, 0.0, 0.0]],
+            )?;
+            current = Some(i);
+        }
+
         // The lens, into the back buffer; else what's there so far back into it.
         if look.lens_draws() {
             let l = &look.lens;
@@ -1186,7 +1280,8 @@ unsafe fn draw_all(
                     l.circular as u32 as f32,
                     l.chromatic.clamp(0.0, 1.0),
                 ],
-                [l.vignette.clamp(0.0, 1.0), 1.0 / w, 0.0, 0.0],
+                [l.vignette.clamp(0.0, 1.0), 1.0 / w, w, h],
+                [1.0 / w, 1.0 / h, 0.0, 0.0],
             ];
             let target = Target {
                 texture: src!().texture.clone(),

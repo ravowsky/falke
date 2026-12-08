@@ -2245,7 +2245,22 @@ fn lens_ui(ui: &mut egui::Ui, l: &mut look::LensSettings) {
                 );
                 ui.checkbox(&mut l.circular, "Circular")
                     .on_hover_text("The whole circle in the picture, black round it");
-                ui.label("The game draws at most 150° across: the edges stretch past that.");
+                ui.add(
+                    egui::Slider::new(&mut l.fisheye_max_view, 60.0..=150.0)
+                        .suffix("°")
+                        .text("Game draws at most"),
+                )
+                .on_hover_text(
+                    "How wide the game itself draws. Wider fills more of the fisheye, but its \
+                     middle is then made of fewer pixels and looks pixelated; narrower is \
+                     sharper in the middle, and the edges stretch past it.",
+                );
+                ui.label(format!(
+                    "The middle is enlarged {:.1}x.",
+                    look::fisheye_center_zoom(l)
+                ));
+                ui.checkbox(&mut l.smooth_edges, "Smooth jagged edges")
+                    .on_hover_text("Smooths the game's stair-stepped edges before they are enlarged");
             }
         }
         slider(ui, "Distortion", &mut l.distortion, -1.0..=1.0);
