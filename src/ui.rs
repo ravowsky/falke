@@ -15,7 +15,7 @@ use crate::{
     camera::{CameraPath, CameraPose, Keyframe, OrbitCamera, fov_approx_eq},
     capture,
     falke::version_string,
-    game, look,
+    fisheye_still, game, look,
     math::Vec3,
     replay::{LoadedReplay, ReplayState},
     video,
@@ -413,6 +413,9 @@ pub struct UiSystem {
     pub look: look::Look,
     /// Where the depth of field last focused (game units).
     last_focus: f32,
+    /// A high-quality fisheye still: its settings, and why the last one could not start.
+    pub still: fisheye_still::StillSettings,
+    still_error: Option<String>,
     /// Whether ffmpeg was found (checked when the Capture window first opens).
     ffmpeg: Option<bool>,
 }
@@ -446,6 +449,8 @@ impl Default for UiSystem {
             ffmpeg: None,
             look: look::Look::default(),
             last_focus: 300.0,
+            still: fisheye_still::StillSettings::default(),
+            still_error: None,
         }
     }
 }
@@ -599,6 +604,8 @@ impl UiSystem {
             }
         }
         self.update_look(frame.as_ref());
+        // A fisheye still being taken turns the camera itself (and holds the world).
+        fisheye_still::apply_plan();
 
         self.shown_bones = frame.as_ref().map(game::skater_bones).unwrap_or_default();
 
@@ -661,6 +668,13 @@ impl UiSystem {
                 egui::CollapsingHeader::new("Lens")
                     .default_open(true)
                     .show(ui, |ui| lens_ui(ui, &mut l.lens));
+                if l.lens.enabled && l.lens.projection == look::Projection::Fisheye {
+                    egui::CollapsingHeader::new("Fisheye still (high quality)")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            still_ui(ui, &mut self.still, &l.lens, &mut self.still_error)
+                        });
+                }
                 egui::CollapsingHeader::new("Depth of field")
                     .default_open(false)
                     .show(ui, |ui| dof_ui(ui, &mut l.dof, l.lens.enabled));
@@ -2268,6 +2282,63 @@ fn lens_ui(ui: &mut egui::Ui, l: &mut look::LensSettings) {
         slider(ui, "Colour fringing", &mut l.chromatic, 0.0..=1.0);
         slider(ui, "Vignette", &mut l.vignette, 0.0..=1.0);
     });
+}
+
+/// A fisheye still put together from several sharp views instead of one enlarged one.
+fn still_ui(
+    ui: &mut egui::Ui,
+    st: &mut fisheye_still::StillSettings,
+    lens: &look::LensSettings,
+    error: &mut Option<String>,
+) {
+    let status = fisheye_still::status();
+    ui.label(
+        "Made from several sharp views of the game instead of one wide view blown up: \
+         no pixelated middle. Keep the camera still while it is taken.",
+    );
+    ui.add_enabled_ui(!status.running && !status.composing, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut st.name);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Size");
+            for k in 1..=4u32 {
+                ui.selectable_value(&mut st.scale, k, format!("{k}x"));
+            }
+        })
+        .response
+        .on_hover_text("Times the screen's size");
+        ui.add(egui::Slider::new(&mut st.detail, 0.75..=2.0).text("Detail"))
+            .on_hover_text(
+                "Views' pixels for one of the still's in its middle: higher is sharper and \
+                 takes more views",
+            );
+        ui.add(egui::Slider::new(&mut st.settle, 2..=90).text("Settle frames"))
+            .on_hover_text(
+                "Frames each view is held before it is read, so effects that lag behind \
+                 the camera (fog, reflections, temporal AA, DLSS) catch up",
+            );
+        ui.checkbox(&mut st.final_image, "After ReShade")
+            .on_hover_text("The views as they reach the screen (ReShade and its add-ons)");
+    });
+    if status.running {
+        ui.label(format!("Drawing view {} of {}...", status.done + 1, status.total));
+        if ui.button("Cancel").clicked() {
+            fisheye_still::cancel();
+        }
+    } else if status.composing {
+        ui.label("Putting the still together...");
+    } else if ui.button("Take still").clicked() {
+        *error = fisheye_still::start(st.clone(), lens).err().map(|e| format!("{e:#}"));
+    }
+    if let Some(e) = error {
+        ui.colored_label(egui::Color32::from_rgb(230, 120, 90), e.as_str());
+    }
+    if let Some(m) = &status.message {
+        ui.label(m);
+    }
+    ui.label(format!("Saved to {}", fisheye_still::folder().display()));
 }
 
 fn dof_ui(ui: &mut egui::Ui, d: &mut look::DofSettings, lens_on: bool) {
