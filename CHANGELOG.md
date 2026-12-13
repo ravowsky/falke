@@ -2,6 +2,7 @@
 
 Unreleased
 ===
+- **Fisheye still (high quality)** in the Lens window: a fisheye picture put together from several sharp views of the game instead of one wide view blown up, so its middle isn't pixelated. The camera holds still and turns through the views (each given a few frames to settle, the world held still), then each pixel looks up its direction in the views that see it (blended where they overlap), with the lens's fisheye mapping, colour fringes and vignette, at 1x to 4x the screen's size, supersampled. Saved as a PNG under `Captures\Fisheye stills`; reads the game's image or the final image after ReShade
 - Fisheye lens: less pixelated. The game's jagged edges are smoothed before the lens enlarges them, the picture is resampled with Catmull-Rom instead of bilinear, and "Game draws at most" trades the fisheye's coverage for a sharper middle (the window shows how much the middle is enlarged); past what the game drew the edges now stretch instead of going black
 - Depth of field and the Depth/Normals passes read reTHAWed's own readable depth buffer in place instead of swapping in falke's, so reTHAWed's ambient occlusion (and motion blur) keep working instead of freezing on screen
 - Capture passes: **World** and **Skater** are replaced by **Normals** (surface directions from the depth buffer, camera space) and **Greenscreen** (the skater over pure green)
