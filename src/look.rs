@@ -406,13 +406,6 @@ fn set_error(e: Option<String>) {
     }
 }
 
-/// The back buffer's size (once the lens has drawn a frame).
-pub fn screen_size() -> Option<(u32, u32)> {
-    let s = SIZE.load(Ordering::Relaxed);
-    let (w, h) = (s >> 16, s & 0xffff);
-    (w > 0 && h > 0).then_some((w, h))
-}
-
 /// Height / width of the picture (9/16 until a frame has been drawn).
 fn aspect() -> f32 {
     let s = SIZE.load(Ordering::Relaxed);
@@ -1047,18 +1040,7 @@ struct Light {
 
 /// Draws the lens over the frame just drawn (in the back buffer).
 pub unsafe fn on_present(dev: &IDirect3DDevice9) {
-    let mut look = look();
-    if crate::fisheye_still::running() {
-        // The views of a fisheye still: only the depth of field (at the lens's focal
-        // length); the still bends, fringes and darkens them itself.
-        if look.dof.follow_lens && look.lens.enabled {
-            look.dof.focal_length = look.lens.equivalent_focal_length();
-            look.dof.follow_lens = false;
-        }
-        look.lens.enabled = false;
-        look.flare.enabled = false;
-        look.dirt.enabled = false;
-    }
+    let look = look();
     if !look.draws_anything() {
         if gpu().is_some() {
             on_reset(dev);

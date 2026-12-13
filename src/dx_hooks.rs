@@ -107,14 +107,11 @@ fn hk_present(
         // capture has it and the overlay doesn't.
         crate::look::on_present(&dev);
 
-        // The views of a fisheye still, read before the overlay is drawn on them.
-        crate::fisheye_still::on_present(&dev);
-
         // Read the frame for a running capture before the overlay is drawn on it.
         video::on_present(&dev);
 
         // A capture of the final image (after ReShade) would have the overlay in it.
-        if !video::hides_overlay() && !crate::fisheye_still::hides_overlay() {
+        if !video::hides_overlay() {
             cell.0.lock().unwrap().present(&dev);
         }
 
@@ -128,7 +125,6 @@ fn hk_reset(
 ) -> HRESULT {
     unsafe {
         video::on_reset(&dev);
-        crate::fisheye_still::on_reset();
         if let Some(cell) = APP.get() {
             cell.0.lock().unwrap().pre_reset();
         }

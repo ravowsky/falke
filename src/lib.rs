@@ -14,7 +14,6 @@ mod thps4;
 mod thug2;
 mod ui;
 mod final_image;
-mod fisheye_still;
 mod video;
 use std::ffi::c_void;
 
