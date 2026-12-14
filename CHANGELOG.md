@@ -2,6 +2,7 @@
 
 Unreleased
 ===
+- **Replay buffer** (like ShadowPlay, for .flk recordings): tick "Replay buffer" in the Replay window and pick how many minutes to keep (1 to 60). Falke then records all the time, keeps only those last minutes in memory, and **F3** saves them as a normal replay named after the date and time (or `<name>_<date>` if a name is typed in). It runs alongside a normal F2 recording and pauses while a replay is played back
 - Fisheye lens: less pixelated. The game's jagged edges are smoothed before the lens enlarges them, the picture is resampled with Catmull-Rom instead of bilinear, and "Game draws at most" trades the fisheye's coverage for a sharper middle (the window shows how much the middle is enlarged); past what the game drew the edges now stretch instead of going black
 - Depth of field and the Depth/Normals passes read reTHAWed's own readable depth buffer in place instead of swapping in falke's, so reTHAWed's ambient occlusion (and motion blur) keep working instead of freezing on screen
 - Capture passes: **World** and **Skater** are replaced by **Normals** (surface directions from the depth buffer, camera space) and **Greenscreen** (the skater over pure green)

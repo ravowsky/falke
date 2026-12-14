@@ -15,8 +15,6 @@ Supported games:
 - Basic replay recording and playback.
 - Frame-locked video capture of the replay (THAW / reTHAWed): any frame rate, no dropped
   frames, with depth, world-only and skater-only passes.
-  
-<img width="2560" height="1440" alt="reTHAWed 2026-12-08 10-39-31_3 After" src="https://github.com/user-attachments/assets/3556d33c-2c20-4726-b306-928e76a173b6" />
 
 ## Installation
 I recommend using the "Ultimate ASI Loader"
@@ -54,6 +52,9 @@ hide it right before you start capturing.
 1. **Record a run.** Type a name in the Replay window and hit **F2** (or the record
    button). F2 does nothing until a name is typed. Press **F2** again to stop. The
    replay is written to `Replays/<name>.flk` next to the game.
+   Or let the **replay buffer** catch it: tick "Replay buffer" in the Replay window and
+   set how many minutes to keep. Falke keeps recording in memory, and **F3** saves the
+   last minutes as `Replays/buffer_<date>_<time>.flk`.
 2. **Load it.** Type the same name into the Replay window's Load box and press Load.
    There is no file browser, so the name is how you find it again.
    Loading a replay clears any camera path you had authored and switches you to POV.
@@ -167,8 +168,6 @@ game's frame, so captures have it and falke's overlay does not.
 - **Lens dirt**: dust, smudges, both, water drops, or a PNG of lens dirt (light dirt on
   black), seen only where light catches it: by bright parts of the picture and by the
   flare's lights.
-<img width="2560" height="1440" alt="reTHAWed 2026-12-14 12-21-07_1 After" src="https://github.com/user-attachments/assets/3b232d82-916e-48d0-9152-e44b3074871d" />
-
 
 The order is that of a camera: depth of field, then flare and dirt, then the lens bends
 the whole picture. The shaders are compiled on first use with Windows' own
