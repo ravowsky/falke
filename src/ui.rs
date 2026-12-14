@@ -300,13 +300,24 @@ pub struct RecordingSession {
     pub active: bool,
     /// The name typed by the user (doubles as the active recording name).
     pub name: String,
+    /// The replay buffer: always recording the last `buffer_minutes`, saved with F3.
+    pub buffer_on: bool,
+    pub buffer_minutes: u32,
 }
+
+/// The replay buffer length offered at first, and the longest one allowed.
+const DEFAULT_BUFFER_MINUTES: u32 = 5;
+const MAX_BUFFER_MINUTES: u32 = 60;
+/// How long the "saved" note stays on screen.
+const BUFFER_NOTE_SECS: f32 = 4.0;
 
 impl Default for RecordingSession {
     fn default() -> Self {
         Self {
             active: false,
             name: String::new(),
+            buffer_on: false,
+            buffer_minutes: DEFAULT_BUFFER_MINUTES,
         }
     }
 }
@@ -332,6 +343,40 @@ impl RecordingSession {
         self.active = false;
         self.name.clear();
     }
+
+    /// Turns the replay buffer on or off, or applies a new length while it is on.
+    pub fn apply_buffer(&mut self) {
+        self.buffer_minutes = self.buffer_minutes.clamp(1, MAX_BUFFER_MINUTES);
+        if self.buffer_on {
+            capture::buffer_start(self.buffer_minutes);
+        } else {
+            capture::buffer_stop();
+        }
+    }
+
+    /// Saves the replay buffer as `buffer_<local date and time>`, or `<name>_<date and
+    /// time>` when a name is typed in.
+    pub fn save_buffer(&self) {
+        let prefix = if self.name.is_empty() || self.active {
+            "buffer"
+        } else {
+            self.name.as_str()
+        };
+        let name = format!("{prefix}_{}", local_timestamp());
+        match capture::buffer_save(&name) {
+            Ok(()) => log::debug!("saving replay buffer: {name}"),
+            Err(e) => log::error!("failed to save replay buffer: {e}"),
+        }
+    }
+}
+
+/// The local date and time as `2026-12-14_18-05-09`, for file names.
+fn local_timestamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -858,6 +903,61 @@ impl UiSystem {
 
     // egui panels
 
+    /// The replay buffer controls: on/off, how many minutes, save, and what it holds.
+    fn replay_buffer_ui(&mut self, ui: &mut egui::Ui) {
+        let rec = &mut self.recording;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut rec.buffer_on, "Replay buffer")
+                .on_hover_text(
+                    "Records all the time and keeps only the last minutes in memory. \
+                     F3 saves them as a replay (named after the date and time).",
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    DragValue::new(&mut rec.buffer_minutes)
+                        .range(1..=MAX_BUFFER_MINUTES)
+                        .speed(0.1)
+                        .suffix(" min"),
+                )
+                .on_hover_text("How much the buffer keeps (and F3 saves).")
+                .changed();
+        });
+        if changed {
+            rec.apply_buffer();
+        }
+        let status = capture::buffer_status();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(status.is_some(), egui::Button::new("💾 Save buffer (F3)"))
+                .clicked()
+            {
+                rec.save_buffer();
+            }
+            if let Some(st) = &status {
+                let secs = st.seconds.max(0.0) as u32;
+                ui.label(format!(
+                    "{}:{:02} held, {:.1} MB",
+                    secs / 60,
+                    secs % 60,
+                    st.bytes as f32 / (1024.0 * 1024.0)
+                ));
+            }
+        });
+        if let Some((result, _)) = status.as_ref().and_then(|s| s.last_save.as_ref()) {
+            match result {
+                Ok(name) => {
+                    ui.label(format!("Last saved: {name}"));
+                }
+                Err(e) => {
+                    ui.colored_label(Color32::LIGHT_RED, format!("Save failed: {e}"));
+                }
+            }
+        }
+    }
+
     pub fn update_replay_detail(&mut self, ctx: &eguiContext) {
         let top_padding = 880.0;
         let right_padding = 40.0;
@@ -907,6 +1007,8 @@ impl UiSystem {
                             }
                         }
                     });
+                    ui.separator();
+                    self.replay_buffer_ui(ui);
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Load:");
@@ -1978,6 +2080,27 @@ pub fn ui_render_loop(ctx: &eguiContext, _i: &mut i32) {
                     Ok(()) => log::debug!("started recording via F2: {}", ui.recording.name),
                     Err(e) => log::error!("failed creating replay: {}", e),
                 }
+            }
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::F3)) && ui.recording.buffer_on {
+            ui.recording.save_buffer();
+        }
+
+        // A short note when the buffer was saved (or could not be).
+        if let Some((result, at)) = capture::buffer_status().and_then(|s| s.last_save) {
+            if at.elapsed().as_secs_f32() < BUFFER_NOTE_SECS {
+                let (text, color) = match result {
+                    Ok(name) => (format!("Replay buffer saved: {name}"), Color32::LIGHT_GREEN),
+                    Err(e) => (format!("Replay buffer not saved: {e}"), Color32::LIGHT_RED),
+                };
+                ctx.debug_painter().text(
+                    Pos2::new(0., 80.),
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::default(),
+                    color,
+                );
             }
         }
 

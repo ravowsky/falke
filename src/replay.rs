@@ -210,6 +210,243 @@ impl BlockWriter {
     }
 }
 
+/// The replay buffer ("instant replay"): records all the time, keeps only the last few
+/// minutes in memory as packed blocks, and writes them out as a normal .flk when asked.
+///
+/// Blocks are independently decodable (each starts with a fresh prediction context), so the
+/// oldest ones can simply be dropped. A saved file keeps the times the frames were captured
+/// at (seconds since the buffer started); `LoadedReplay::load` only looks at the gaps between
+/// them, so it plays from zero like any other recording.
+pub struct ReplayBuffer {
+    encoder: blocks::Encoder,
+    /// Time of the first frame in the block being encoded.
+    block_first: f32,
+    tx: Option<std::sync::mpsc::Sender<BufferMsg>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    status: std::sync::Arc<std::sync::Mutex<BufferStatus>>,
+    started: Option<Instant>,
+    last: Option<(f32, ReplayState)>,
+}
+
+/// What the buffer holds right now and how the last save went, for the UI.
+#[derive(Clone, Debug, Default)]
+pub struct BufferStatus {
+    /// Seconds of recording held (whole blocks; may be a little more than asked for).
+    pub seconds: f32,
+    pub frames: u64,
+    pub bytes: usize,
+    /// The last save: the file name (without folder and extension), or the error.
+    pub last_save: Option<(Result<String, String>, Instant)>,
+}
+
+enum BufferMsg {
+    Block {
+        raw: Vec<u8>,
+        frames: u64,
+        first: f32,
+        last: f32,
+    },
+    Keep(f32),
+    Save(PathBuf),
+}
+
+struct PackedBlock {
+    data: Vec<u8>,
+    frames: u64,
+    first: f32,
+    last: f32,
+}
+
+impl ReplayBuffer {
+    /// Starts buffering, keeping (at least) the last `keep_secs` seconds.
+    pub fn new(keep_secs: f32) -> Self {
+        let status = std::sync::Arc::new(std::sync::Mutex::new(BufferStatus::default()));
+        let (tx, rx) = std::sync::mpsc::channel::<BufferMsg>();
+        let thread_status = status.clone();
+        let thread = std::thread::Builder::new()
+            .name("falke replay buffer".into())
+            .spawn(move || buffer_thread(rx, keep_secs, thread_status))
+            .map_err(|e| log::error!("failed to start the replay buffer thread: {e}"))
+            .ok();
+        Self {
+            encoder: blocks::Encoder::default(),
+            block_first: 0.0,
+            tx: Some(tx),
+            thread,
+            status,
+            started: None,
+            last: None,
+        }
+    }
+
+    /// Like `Replay::write_frame`: frames without skaters and repeated frames are skipped.
+    pub fn push_frame(&mut self, state: &ReplayState) -> Result<()> {
+        if state.skaters.is_empty() {
+            return Ok(());
+        }
+        let time = self
+            .started
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_secs_f32();
+        if let Some((last_time, last)) = &self.last {
+            if last.skaters == state.skaters
+                && last.camera == state.camera
+                && time - last_time < SAME_FRAME_KEEP_AFTER
+            {
+                return Ok(());
+            }
+        }
+        if self.encoder.frames == 0 {
+            self.block_first = time;
+        }
+        self.encoder.push(state, time);
+        self.last = Some((time, state.clone()));
+        if self.encoder.frames >= blocks::BLOCK_FRAMES {
+            self.send_block()?;
+        }
+        Ok(())
+    }
+
+    fn send_block(&mut self) -> Result<()> {
+        if self.encoder.frames == 0 {
+            return Ok(());
+        }
+        let frames = self.encoder.frames as u64;
+        let raw = self.encoder.take();
+        let last = self.last.as_ref().map(|(t, _)| *t).unwrap_or(self.block_first);
+        self.send(BufferMsg::Block {
+            raw,
+            frames,
+            first: self.block_first,
+            last,
+        })
+    }
+
+    fn send(&self, msg: BufferMsg) -> Result<()> {
+        self.tx
+            .as_ref()
+            .context("replay buffer closed")?
+            .send(msg)
+            .map_err(|_| anyhow::anyhow!("replay buffer stopped"))
+    }
+
+    /// Changes how much is kept. Shrinking drops the oldest blocks right away.
+    pub fn set_keep_secs(&self, keep_secs: f32) {
+        let _ = self.send(BufferMsg::Keep(keep_secs));
+    }
+
+    /// Writes what the buffer holds (up to this frame) to `Replays/<name>.flk`. The writing
+    /// happens on the buffer's thread; the result shows up in `status().last_save`.
+    /// Buffering carries on.
+    pub fn save(&mut self, name: &str) -> Result<()> {
+        self.send_block()?;
+        self.send(BufferMsg::Save(
+            PathBuf::from(REPLAY_FOLDER).join(name.to_owned() + ".flk"),
+        ))
+    }
+
+    pub fn status(&self) -> BufferStatus {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for ReplayBuffer {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn buffer_thread(
+    rx: std::sync::mpsc::Receiver<BufferMsg>,
+    mut keep_secs: f32,
+    status: std::sync::Arc<std::sync::Mutex<BufferStatus>>,
+) {
+    let mut ring: std::collections::VecDeque<PackedBlock> = std::collections::VecDeque::new();
+    for msg in rx {
+        match msg {
+            BufferMsg::Block {
+                raw,
+                frames,
+                first,
+                last,
+            } => match blocks::pack(&raw) {
+                Ok(data) => ring.push_back(PackedBlock {
+                    data,
+                    frames,
+                    first,
+                    last,
+                }),
+                Err(e) => log::error!("replay buffer: failed to pack a block: {e}"),
+            },
+            BufferMsg::Keep(secs) => keep_secs = secs,
+            BufferMsg::Save(path) => {
+                let result = write_buffer(&ring, &path);
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let result = match result {
+                    Ok(frames) => {
+                        log::info!("replay buffer saved: {frames} frames → {path:?}");
+                        Ok(name)
+                    }
+                    Err(e) => {
+                        log::error!("failed to save the replay buffer to {path:?}: {e:#}");
+                        Err(format!("{e:#}"))
+                    }
+                };
+                if let Ok(mut s) = status.lock() {
+                    s.last_save = Some((result, Instant::now()));
+                }
+            }
+        }
+        // Drop the oldest block while the rest still covers the time asked for.
+        while ring.len() > 1 {
+            let newest = ring.back().map(|b| b.last).unwrap_or(0.0);
+            if newest - ring[1].first >= keep_secs {
+                ring.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Ok(mut s) = status.lock() {
+            s.seconds = match (ring.front(), ring.back()) {
+                (Some(a), Some(b)) => b.last - a.first,
+                _ => 0.0,
+            };
+            s.frames = ring.iter().map(|b| b.frames).sum();
+            s.bytes = ring.iter().map(|b| b.data.len()).sum();
+        }
+    }
+}
+
+/// Writes the blocks as a version 6 replay. Returns the number of frames written.
+fn write_buffer(
+    ring: &std::collections::VecDeque<PackedBlock>,
+    path: &std::path::Path,
+) -> Result<u64> {
+    let frames: u64 = ring.iter().map(|b| b.frames).sum();
+    if frames == 0 {
+        anyhow::bail!("the buffer is empty (no skater recorded yet)");
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).context("failed to create Replays directory")?;
+    }
+    let file = std::fs::File::create(path).context("failed to create replay file")?;
+    let mut out = BufWriter::new(file);
+    out.write_all(&[FLK_REPLAY_VERSION])?;
+    out.write_all(&frames.to_le_bytes())?;
+    for block in ring {
+        out.write_all(&block.data)?;
+    }
+    out.flush()?;
+    Ok(frames)
+}
+
 pub struct LoadedReplay {
     pub name: String,
     pub frame_count: u64,
@@ -809,6 +1046,85 @@ mod tests {
             .iter()
             .fold((f32::MAX, 0f32), |(a, b), g| (a.min(*g), b.max(*g)));
         assert!(hi - lo < 1e-5, "{gaps:?}");
+    }
+
+    #[test]
+    fn buffer_keeps_the_last_blocks_and_saves_them() {
+        let dir = std::env::temp_dir().join(format!("falke_buf_{}", std::process::id()));
+        let path = dir.join("buf.flk");
+        let mut ring = std::collections::VecDeque::new();
+        let mut enc = blocks::Encoder::default();
+        let mut all = Vec::new();
+        for b in 0..3 {
+            for i in 0..blocks::BLOCK_FRAMES {
+                let n = b * blocks::BLOCK_FRAMES + i;
+                let mut f = ReplayState::default();
+                let mut s = SkaterState {
+                    world_pos: [n as f32, 0.0, 0.0],
+                    world_matrix: [0.0; 16],
+                    bone_count: 2,
+                    bone_quats: [[0.0, 0.0, 0.0, 1.0]; MAX_BONES],
+                    bone_trans: [[0.0; 4]; MAX_BONES],
+                };
+                s.bone_trans[1] = [n as f32 * 0.5, 1.0, 2.0, 0.0];
+                f.skaters.push(s);
+                enc.push(&f, 100.0 + n as f32 / 60.0);
+                all.push(f);
+            }
+            let raw = enc.take();
+            ring.push_back(PackedBlock {
+                data: blocks::pack(&raw).unwrap(),
+                frames: blocks::BLOCK_FRAMES as u64,
+                first: 0.0,
+                last: 0.0,
+            });
+        }
+        // Drop the oldest block, as the ring does.
+        ring.pop_front();
+        assert_eq!(write_buffer(&ring, &path).unwrap(), 2 * blocks::BLOCK_FRAMES as u64);
+        let mut file = BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut head = [0u8; 9];
+        file.read_exact(&mut head).unwrap();
+        let frames = blocks::read_all(&mut file).unwrap();
+        assert_eq!(frames.len(), 2 * blocks::BLOCK_FRAMES);
+        for (f, want) in frames.iter().zip(&all[blocks::BLOCK_FRAMES..]) {
+            assert_eq!(f.skaters, want.skaters);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn buffer_trims_and_saves_through_its_thread() {
+        let name = format!("falke_buf_live_{}", std::process::id());
+        let path = PathBuf::from(REPLAY_FOLDER).join(format!("{name}.flk"));
+        // Keep nothing: only the newest block survives.
+        let mut buf = ReplayBuffer::new(0.0);
+        for n in 0..(3 * blocks::BLOCK_FRAMES + 10) {
+            let mut f = ReplayState::default();
+            f.skaters.push(SkaterState {
+                world_pos: [n as f32, 0.0, 0.0],
+                world_matrix: [0.0; 16],
+                bone_count: 1,
+                bone_quats: [[0.0, 0.0, 0.0, 1.0]; MAX_BONES],
+                bone_trans: [[0.0; 4]; MAX_BONES],
+            });
+            buf.push_frame(&f).unwrap();
+        }
+        buf.save(&name).unwrap();
+        let t0 = Instant::now();
+        while buf.status().last_save.is_none() && t0.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(buf.status().last_save, Some((Ok(_), _))));
+        let mut file = BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut head = [0u8; 9];
+        file.read_exact(&mut head).unwrap();
+        let frames = blocks::read_all(&mut file).unwrap();
+        // The last whole block and the 10 frames after it, at most.
+        assert!(frames.len() <= blocks::BLOCK_FRAMES + 10, "{}", frames.len());
+        assert_eq!(frames.last().unwrap().skaters[0].world_pos[0], (3 * blocks::BLOCK_FRAMES + 9) as f32);
+        assert_eq!(u64::from_le_bytes(head[1..].try_into().unwrap()), frames.len() as u64);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
