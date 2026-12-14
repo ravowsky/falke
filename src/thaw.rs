@@ -173,6 +173,9 @@ impl Game for Thaw {
                 check_mover_layout();
             }
             report_moving_objects();
+            // A frame stores its entry count in one byte: the skater and its parts come
+            // first, so only the last cars / people are dropped on a crowded frame.
+            frame.skaters.truncate(u8::MAX as usize);
         }
     }
 
@@ -449,7 +452,7 @@ fn note_part(this: usize, count: u32, a4: u32, a5: u32, scale: [f32; 3], drawn: 
     };
     if let Some(c) = parts.iter_mut().find(|c| c.this == this) {
         *c = call;
-    } else if parts.len() < 24 {
+    } else if parts.len() < MAX_SEEN_PARTS {
         parts.push(call);
     }
 }
@@ -522,9 +525,22 @@ fn commit_skater(pose_addr: usize, pos: &[f32; 3], matrix: &[f32; 16], part_worl
         .collect();
     usable.sort_by_key(|c| c.this);
     usable.truncate(MAX_PARTS);
-    let per_part = part_worlds.len() == usable.len();
+    // One recorded matrix per part, in address order. Recordings from before MAX_PARTS was
+    // raised hold only the first 16 of a created skater's parts; the rest follow the skater's
+    // own matrix instead of being left out (and drawn where the real skater is).
+    let per_part = !part_worlds.is_empty() && part_worlds.len() <= usable.len();
+    if part_worlds.len() != usable.len() && LAYOUT_NOTES.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
+        log::info!(
+            "[THAW] replay has {} part matrices, the skater draws {} parts",
+            part_worlds.len(),
+            usable.len()
+        );
+    }
     for (k, c) in usable.iter().enumerate() {
-        let base = if per_part { &part_worlds[k] } else { &world };
+        let base = match part_worlds.get(k) {
+            Some(m) if per_part => m,
+            _ => &world,
+        };
         let mut part_world = scaled(base, c.scale);
         unsafe {
             CommitPartHook.call(
@@ -2433,7 +2449,13 @@ fn part_world_matrices() -> Vec<[f32; 16]> {
     parts.iter().map(|c| c.drawn).collect()
 }
 
-const MAX_PARTS: usize = 16;
+/// Parts recorded and replayed per frame. A pro has 12; a created skater has one per piece
+/// of clothing and gear and can go past 16, which cut off the last parts (by address): they
+/// were not redrawn in the replay and stayed where the game's real skater is (the board
+/// lying on the ground there, while the replayed skater rides nothing).
+const MAX_PARTS: usize = 48;
+/// Parts remembered (a few more than drawn, for the ones that come and go).
+const MAX_SEEN_PARTS: usize = 64;
 
 fn write_matrices(addr: usize, matrices: &[[f32; 16]], count: usize) {
     for (i, m) in matrices.iter().take(count).enumerate() {
