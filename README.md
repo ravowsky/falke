@@ -15,6 +15,8 @@ Supported games:
 - Basic replay recording and playback.
 - Frame-locked video capture of the replay (THAW / reTHAWed): any frame rate, no dropped
   frames, with depth, world-only and skater-only passes.
+  
+<img width="2560" height="1440" alt="reTHAWed 2026-12-08 10-39-31_3 After" src="https://github.com/user-attachments/assets/3556d33c-2c20-4726-b306-928e76a173b6" />
 
 ## Installation
 I recommend using the "Ultimate ASI Loader"
@@ -165,6 +167,8 @@ game's frame, so captures have it and falke's overlay does not.
 - **Lens dirt**: dust, smudges, both, water drops, or a PNG of lens dirt (light dirt on
   black), seen only where light catches it: by bright parts of the picture and by the
   flare's lights.
+<img width="2560" height="1440" alt="reTHAWed 2026-12-14 12-21-07_1 After" src="https://github.com/user-attachments/assets/3b232d82-916e-48d0-9152-e44b3074871d" />
+
 
 The order is that of a camera: depth of field, then flare and dirt, then the lens bends
 the whole picture. The shaders are compiled on first use with Windows' own
