@@ -54,7 +54,8 @@ hide it right before you start capturing.
    replay is written to `Replays/<name>.flk` next to the game.
    Or let the **replay buffer** catch it: tick "Replay buffer" in the Replay window and
    set how many minutes to keep. Falke keeps recording in memory, and **F3** saves the
-   last minutes as `Replays/buffer_<date>_<time>.flk`.
+   last minutes as `Replays/<online name>_<date>_<time>.flk` (`buffer_...` outside reTHAWed).
+   Saved replays show up in the **Load** dropdown of the Replay window, newest first.
 2. **Load it.** Type the same name into the Replay window's Load box and press Load.
    There is no file browser, so the name is how you find it again.
    Loading a replay clears any camera path you had authored and switches you to POV.

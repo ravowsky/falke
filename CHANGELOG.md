@@ -2,6 +2,8 @@
 
 Unreleased
 ===
+- Replay window: **Load** is now a dropdown of the replays in the Replays folder (newest first) instead of a text box
+- Replay buffer saves are named after your online name (reTHAWed): `<name>_<date>_<time>.flk`, or `buffer_...` outside reTHAWed
 - THAW replays of created skaters: all of the skater's model parts are recorded and redrawn (up to 48, was 16). Past 16 the last parts, often the board, were left where the real skater stands; older recordings now draw those parts with the skater's own matrix
 - **Replay buffer** (like ShadowPlay, for .flk recordings): tick "Replay buffer" in the Replay window and pick how many minutes to keep (1 to 60). Falke then records all the time, keeps only those last minutes in memory, and **F3** saves them as a normal replay named after the date and time (or `<name>_<date>` if a name is typed in). It runs alongside a normal F2 recording and pauses while a replay is played back
 - Fisheye lens: less pixelated. The game's jagged edges are smoothed before the lens enlarges them, the picture is resampled with Catmull-Rom instead of bilinear, and "Game draws at most" trades the fisheye's coverage for a sharper middle (the window shows how much the middle is enlarged); past what the game drew the edges now stretch instead of going black
