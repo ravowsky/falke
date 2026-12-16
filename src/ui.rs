@@ -354,20 +354,59 @@ impl RecordingSession {
         }
     }
 
-    /// Saves the replay buffer as `buffer_<local date and time>`, or `<name>_<date and
-    /// time>` when a name is typed in.
+    /// Saves the replay buffer as `<online name>_<local date and time>` (`buffer_...` when
+    /// the game has no online name), with the typed-in name in front when there is one.
     pub fn save_buffer(&self) {
-        let prefix = if self.name.is_empty() || self.active {
-            "buffer"
+        let who = online_name().unwrap_or_else(|| "buffer".to_owned());
+        let name = if self.name.is_empty() || self.active {
+            format!("{who}_{}", local_timestamp())
         } else {
-            self.name.as_str()
+            format!("{}_{who}_{}", self.name, local_timestamp())
         };
-        let name = format!("{prefix}_{}", local_timestamp());
         match capture::buffer_save(&name) {
             Ok(()) => log::debug!("saving replay buffer: {name}"),
             Err(e) => log::error!("failed to save replay buffer: {e}"),
         }
     }
+}
+
+/// The player's online name from reTHAWed (rthw.dll exports `RTHW_GetPlayerName`), made safe
+/// for a file name. None outside reTHAWed or before a name is set.
+fn online_name() -> Option<String> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::s;
+    let module = unsafe { GetModuleHandleA(s!("rthw.dll")) }.ok()?;
+    let func = unsafe { GetProcAddress(module, s!("RTHW_GetPlayerName")) }?;
+    let get: unsafe extern "C" fn() -> *const std::ffi::c_char = unsafe { std::mem::transmute(func) };
+    let ptr = unsafe { get() };
+    if ptr.is_null() {
+        return None;
+    }
+    let raw = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    let name = sanitize_file_name(&raw);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Keeps letters, digits, `-`, `_`, `.` and spaces (as `_`); drops THAW's `\cN` colour codes.
+fn sanitize_file_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            // A colour / formatting code: the backslash and the letter + digit after it.
+            chars.next();
+            if chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+                chars.next();
+            }
+            continue;
+        }
+        if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            out.push(c);
+        } else if c == ' ' && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches(|c| c == '_' || c == '.').chars().take(32).collect()
 }
 
 /// The local date and time as `2026-12-14_18-05-09`, for file names.
@@ -1013,10 +1052,26 @@ impl UiSystem {
                     ui.horizontal(|ui| {
                         ui.label("Load:");
                         ui.add_enabled_ui(self.loaded_replay.is_none(), |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.load_name)
-                                    .desired_width(120.0),
-                            );
+                            // The replays in the Replays folder, newest first.
+                            let shown = if self.load_name.is_empty() {
+                                "Pick a replay...".to_owned()
+                            } else {
+                                self.load_name.clone()
+                            };
+                            let load_name = &mut self.load_name;
+                            egui::ComboBox::from_id_salt("falke_load_replay")
+                                .width(180.0)
+                                .height(400.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    let files = crate::replay::list_replays();
+                                    if files.is_empty() {
+                                        ui.label("No replays in the Replays folder");
+                                    }
+                                    for name in files {
+                                        ui.selectable_value(load_name, name.clone(), name);
+                                    }
+                                });
                         });
 
                         let can_load = !self.load_name.is_empty() && self.loaded_replay.is_none();

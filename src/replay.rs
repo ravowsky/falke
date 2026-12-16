@@ -210,6 +210,33 @@ impl BlockWriter {
     }
 }
 
+/// The names (without `.flk`) of the replays in the Replays folder, newest first.
+pub fn list_replays() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(REPLAY_FOLDER) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, String)> = dir
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if !path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("flk"))
+            {
+                return None;
+            }
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    files.into_iter().map(|(_, name)| name).collect()
+}
+
 /// The replay buffer ("instant replay"): records all the time, keeps only the last few
 /// minutes in memory as packed blocks, and writes them out as a normal .flk when asked.
 ///
